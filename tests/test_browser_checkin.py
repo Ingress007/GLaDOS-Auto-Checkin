@@ -297,7 +297,9 @@ class BrowserFlowTests(unittest.TestCase):
 
     def test_readonly_diagnostic_blocks_cross_origin_business_writes(self):
         self.server.cross_origin_write = True
-        self.driver.diagnose(self.session, {}, "first@example.com")
+        with patch.object(browser, "TURNSTILE_HOST", "localhost"):
+            result = self.driver.diagnose(self.session, {}, "first@example.com")
+        self.assertGreaterEqual(result["blocked_business_writes"], 1)
         self.assertEqual(self.server.posts, [])
 
     def test_diagnostic_reports_unfinished_turnstile_without_claiming_success(self):
@@ -313,11 +315,11 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertTrue(result["turnstile_ready"])
         self.assertEqual(self.server.posts, [])
 
-    def test_diagnostic_scrolls_verification_area_into_view_without_clicking(self):
+    def test_diagnostic_does_not_scroll_to_activate_verification(self):
         self.server.token = ""
         self.server.below_fold = True
         result = self.driver.diagnose(self.session, {}, "first@example.com")
-        self.assertTrue(result["turnstile_ready"])
+        self.assertFalse(result["turnstile_ready"])
         self.assertEqual(self.server.posts, [])
 
     def test_verification_box_can_be_located_inside_closed_shadow_dom(self):
@@ -333,12 +335,12 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertEqual(boxes[0]["width"], 300)
         self.assertEqual(boxes[0]["height"], 65)
 
-    def test_standard_verification_checkbox_is_completed_without_business_post(self):
+    def test_readonly_diagnostic_does_not_operate_verification_checkbox(self):
         self.server.token = ""
         self.server.checkbox = True
         with patch.object(browser, "TURNSTILE_HOST", "127.0.0.1", create=True):
             result = self.driver.diagnose(self.session, {}, "first@example.com")
-        self.assertTrue(result["turnstile_ready"])
+        self.assertFalse(result["turnstile_ready"])
         self.assertEqual(self.server.posts, [])
 
     def test_account_context_does_not_leak_cookies_to_next_account(self):

@@ -40,7 +40,7 @@ jobs:
           restore-keys: |
             glados-cookies-v1-main-
       # 无 mode 输入；固定只读命令，不能切换为签到。也不提供推送或兑换配置。
-      - name: Inspect existing session and verification without submitting
+      - name: Observe session and verification page without interacting
         run: |
           google-chrome --version
           xvfb-run -a python -B checkin.py --check-challenge --no-exchange --account-limit 1

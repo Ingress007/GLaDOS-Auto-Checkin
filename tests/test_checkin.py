@@ -212,8 +212,8 @@ class EmailAccountsTests(unittest.TestCase):
         before = self.store.path.read_bytes()
         driver = MagicMock()
         driver.user_agent = "fixture browser"
-        driver.diagnose.return_value = {"code": 0, "challenge_loaded": True,
-                                       "turnstile_required": True, "turnstile_ready": True}
+        driver.diagnose.return_value = {"code": 0, "challenge_loaded": True, "challenge_http": 200,
+                                       "turnstile_required": True, "turnstile_ready": False}
         with patch.object(checkin.requests, "Session", return_value=session), \
                 patch.object(checkin, "BrowserCheckin") as constructor, \
                 patch.object(checkin, "push_all", side_effect=AssertionError("diagnostic pushed")), \
