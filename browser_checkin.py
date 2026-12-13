@@ -309,6 +309,7 @@ class BrowserCheckin:
         turnstile_codes = set()
         turnstile_http = set()
         blocked_verification = 0
+        blocked_business_writes = 0
 
         def console_message(message):
             # 只收集固定格式的错误码，不记录控制台原文（可能包含账号或令牌）。
@@ -320,9 +321,17 @@ class BrowserCheckin:
                 turnstile_http.add(response.status)
 
         def guard(route):
-            nonlocal sent, blocked_verification
+            nonlocal sent, blocked_verification, blocked_business_writes
             request = route.request
             url = urlsplit(request.url)
+            if (readonly and request.method not in ("GET", "HEAD", "OPTIONS")
+                    and url.hostname != TURNSTILE_HOST):
+                # 只读模式也拦截跨域业务写请求，仅允许独立 Cloudflare 域的验证通信。
+                blocked_business_writes += 1
+                if url.path.startswith("/cdn-cgi/challenge-platform/"):
+                    blocked_verification += 1
+                route.abort()
+                return
             if (url.scheme, url.netloc) == (base.scheme, base.netloc) and request.method not in ("GET", "HEAD", "OPTIONS"):
                 # 官网页面只能提交一次签到，不允许兑换、游戏、退出或验证码写操作。
                 if readonly or not armed or sent or request.method != "POST" or url.path != "/api/user/checkin":
@@ -391,7 +400,9 @@ class BrowserCheckin:
             ready = self._wait_for_verification(page) if challenge.get("turnstile") else False
             if readonly:
                 # 读取页面实际生成的令牌状态，不输出 nonce/proof/令牌本身。
-                visibility = page.evaluate("({focused:document.hasFocus(),visible:document.visibilityState})")
+                visibility = page.evaluate("({focused:document.hasFocus(),visible:document.visibilityState,"
+                                           "webdriver:navigator.webdriver===true,platform:navigator.platform,"
+                                           "userAgent:navigator.userAgent})")
                 if not ready and os.getenv("GLADOS_DIAGNOSTIC_SCREENSHOTS") == "true":
                     closed_boxes = _verification_boxes(page)
                     if closed_boxes:
@@ -421,7 +432,8 @@ class BrowserCheckin:
                         "turnstile_required": bool(challenge.get("turnstile")), "turnstile_ready": ready,
                         "turnstile_fields": page.locator('input[name="cf-turnstile-response"]').count(),
                         "turnstile_http": sorted(turnstile_http), "turnstile_codes": sorted(turnstile_codes),
-                        "blocked_verification": blocked_verification, "visibility": visibility}
+                        "blocked_verification": blocked_verification, "visibility": visibility,
+                        "checkin_submitted": sent, "blocked_business_writes": blocked_business_writes}
 
             logger.info("通过官网浏览器页面执行签到验证（当前浏览器会话最多提交一次）")
             armed = True

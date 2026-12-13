@@ -904,6 +904,9 @@ def check_browser_challenges(settings, store, cookies):
                                 index, result.get("turnstile_fields", 0), result.get("turnstile_http", []),
                                 result.get("turnstile_codes", []), result.get("blocked_verification", 0),
                                 result.get("visibility", {}))
+                    logger.info("账号 %d 只读边界: 已提交签到=%s, 拦截业务写请求=%s；页面就绪不代表签到接口接受",
+                                index, result.get("checkin_submitted", False),
+                                result.get("blocked_business_writes", 0))
                     failed |= not passed
                 except (AuthError, BrowserCheckinError) as error:
                     logger.warning("账号 %d 验证诊断失败: %s", index, error)

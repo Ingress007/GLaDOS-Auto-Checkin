@@ -1,0 +1,55 @@
+name: GLaDOS Read-only Diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: glados-readonly-diagnostics
+      cancel-in-progress: true
+    env:
+      PYTHONIOENCODING: utf-8
+      GLADOS_EMAILS: ${{ secrets.GLADOS_EMAILS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies and offline test browser
+        run: |
+          pip install -r requirements.txt --no-cache-dir
+          python -m playwright install --with-deps --no-shell chromium
+      - name: Run offline tests
+        run: python -B -m unittest discover -s tests -v
+        env:
+          GLADOS_BROWSER_TESTS: '1'
+      # 只恢复密文，不保存或覆盖任何账号缓存。
+      - name: Restore encrypted cookies (read only)
+        if: env.GLADOS_EMAILS != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: .glados/cookies.enc
+          enableCrossOsArchive: true
+          key: glados-readonly-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            glados-cookies-v1-main-
+      # 无 mode 输入；固定只读命令，不能切换为签到。也不提供推送或兑换配置。
+      - name: Inspect existing session and verification without submitting
+        run: |
+          google-chrome --version
+          xvfb-run -a python -B checkin.py --check-challenge --no-exchange --account-limit 1
+        env:
+          GLADOS_BROWSER_HEADLESS: 'false'
+          GLADOS_BROWSER_CHANNEL: 'chrome'
+          GLADOS_BROWSER_LAUNCH: 'native'
+          GLADOS_DIAGNOSTIC_SCREENSHOTS: 'false'
+          COOKIES: ${{ secrets.COOKIES || vars.COOKIES }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          COOKIE_STORE_KEY: ${{ secrets.COOKIE_STORE_KEY }}

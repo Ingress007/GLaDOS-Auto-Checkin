@@ -172,6 +172,9 @@ class Fixture(BaseHTTPRequestHandler):
                 page = page.replace("<script>", "<script>addEventListener('scroll',()=>{document.querySelector('input').value='visible-token'});")
             if self.server.background:
                 page = page.replace("<script>", "<script>fetch('/api/user/checkin',{method:'POST',body:'background'}).catch(()=>{});")
+            if getattr(self.server, "cross_origin_write", False):
+                page = page.replace("<script>", "<script>fetch('http://localhost:%d/api/user/checkin',"
+                                    "{method:'POST',mode:'no-cors',body:'background'}).catch(()=>{});" % self.server.server_port)
             if self.server.checkbox:
                 page = page.replace("<script>", """<div id="verification"></div><script>
                     document.querySelector('#verification').attachShadow({mode:'closed'}).innerHTML =
@@ -240,6 +243,7 @@ class BrowserFlowTests(unittest.TestCase):
         self.server.below_fold = False
         self.server.checkbox = False
         self.server.background = False
+        self.server.cross_origin_write = False
         self.server.stall = False
         self.session = requests.Session()
         self.session.cookies.set("gld:sess", "original", domain="127.0.0.1", path="/")
@@ -283,6 +287,18 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertTrue(result["turnstile_ready"])
         self.assertEqual(self.server.posts, [])
         self.assertEqual(list(self.session.cookies), before)
+
+    def test_readonly_diagnostic_reports_zero_submissions_even_for_background_checkin(self):
+        self.server.background = True
+        result = self.driver.diagnose(self.session, {}, "first@example.com")
+        self.assertFalse(result["checkin_submitted"])
+        self.assertGreaterEqual(result["blocked_business_writes"], 1)
+        self.assertEqual(self.server.posts, [])
+
+    def test_readonly_diagnostic_blocks_cross_origin_business_writes(self):
+        self.server.cross_origin_write = True
+        self.driver.diagnose(self.session, {}, "first@example.com")
+        self.assertEqual(self.server.posts, [])
 
     def test_diagnostic_reports_unfinished_turnstile_without_claiming_success(self):
         self.server.token = ""
