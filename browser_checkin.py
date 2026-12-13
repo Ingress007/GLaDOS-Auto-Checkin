@@ -15,6 +15,11 @@ from glados_auth import is_auth_failure
 
 ORIGIN = "https://glados.cloud"
 TURNSTILE_HOST = "challenges.cloudflare.com"
+DIAGNOSTIC_PUBLIC_HOSTS = {"deepshark.net", "cloudflareinsights.com", "static.cloudflareinsights.com"}
+DIAGNOSTIC_PUBLIC_PATHS = {
+    "/api/user/checkin", "/api/user/onboard-events", "/api/event", "/cdn-cgi/rum",
+}
+CHALLENGE_PLATFORM_PREFIX = "/cdn-cgi/challenge-platform/"
 logger = logging.getLogger("GLaDOS")
 TOKEN_READY = """() => {
     try {
@@ -306,6 +311,7 @@ class BrowserCheckin:
         sent = False
         armed = False
         base = urlsplit(ORIGIN)
+        diagnostic_hosts = DIAGNOSTIC_PUBLIC_HOSTS | {base.hostname, TURNSTILE_HOST}
         turnstile_codes = set()
         turnstile_http = set()
         blocked_verification = 0
@@ -327,14 +333,23 @@ class BrowserCheckin:
             if readonly and request.method not in ("GET", "HEAD", "OPTIONS"):
                 # 拦截所有域的写请求，只观察页面及验证资源的加载情况。
                 blocked_business_writes += 1
-                if url.path.startswith("/cdn-cgi/challenge-platform/"):
-                    blocked_verification += 1
                 route.abort()
+                if url.path.startswith(CHALLENGE_PLATFORM_PREFIX):
+                    blocked_verification += 1
+                    safe_path = CHALLENGE_PLATFORM_PREFIX + "<redacted>"
+                elif url.path in DIAGNOSTIC_PUBLIC_PATHS:
+                    safe_path = url.path
+                else:
+                    safe_path = "/<redacted>"
+                # 只输出已知公开域名和固定路径，原始 URL、请求头和请求体均不进入日志。
+                method = request.method if request.method in ("POST", "PUT", "PATCH", "DELETE") else "OTHER"
+                hostname = url.hostname if url.hostname in diagnostic_hosts else "<redacted>"
+                logger.info("只读拦截: method=%s host=%s path=%s", method, hostname, safe_path)
                 return
             if (url.scheme, url.netloc) == (base.scheme, base.netloc) and request.method not in ("GET", "HEAD", "OPTIONS"):
                 # 官网页面只能提交一次签到，不允许兑换、游戏、退出或验证码写操作。
                 if not armed or sent or request.method != "POST" or url.path != "/api/user/checkin":
-                    if url.path.startswith("/cdn-cgi/challenge-platform/"):
+                    if url.path.startswith(CHALLENGE_PLATFORM_PREFIX):
                         blocked_verification += 1
                     route.abort()
                     return

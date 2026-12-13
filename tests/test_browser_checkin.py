@@ -171,10 +171,13 @@ class Fixture(BaseHTTPRequestHandler):
                 page = page.replace('<input type="hidden"', '<div style="height:2000px"></div><input type="hidden"')
                 page = page.replace("<script>", "<script>addEventListener('scroll',()=>{document.querySelector('input').value='visible-token'});")
             if self.server.background:
-                page = page.replace("<script>", "<script>fetch('/api/user/checkin',{method:'POST',body:'background'}).catch(()=>{});")
+                page = page.replace("<script>", "<script>fetch('/api/user/checkin?private-query=secret',"
+                                    "{method:'POST',body:'private-body'}).catch(()=>{});")
             if getattr(self.server, "cross_origin_write", False):
-                page = page.replace("<script>", "<script>fetch('http://localhost:%d/api/user/checkin',"
-                                    "{method:'POST',mode:'no-cors',body:'background'}).catch(()=>{});" % self.server.server_port)
+                page = page.replace("<script>",
+                                    "<script>fetch('http://localhost:%d/cdn-cgi/challenge-platform/private-segment',"
+                                    "{method:'POST',mode:'no-cors',body:'private-body'}).catch(()=>{});"
+                                    "fetch('/unrecognized/private-segment',{method:'POST'}).catch(()=>{});" % self.server.server_port)
             if self.server.checkbox:
                 page = page.replace("<script>", """<div id="verification"></div><script>
                     document.querySelector('#verification').attachShadow({mode:'closed'}).innerHTML =
@@ -290,17 +293,24 @@ class BrowserFlowTests(unittest.TestCase):
 
     def test_readonly_diagnostic_reports_zero_submissions_even_for_background_checkin(self):
         self.server.background = True
-        result = self.driver.diagnose(self.session, {}, "first@example.com")
+        with self.assertLogs("GLaDOS", level="INFO") as blocked:
+            result = self.driver.diagnose(self.session, {}, "first@example.com")
         self.assertFalse(result["checkin_submitted"])
         self.assertGreaterEqual(result["blocked_business_writes"], 1)
         self.assertEqual(self.server.posts, [])
+        self.assertIn("只读拦截: method=POST host=127.0.0.1 path=/api/user/checkin", "\n".join(blocked.output))
+        self.assertNotIn("private-", "\n".join(blocked.output))
 
     def test_readonly_diagnostic_blocks_cross_origin_business_writes(self):
         self.server.cross_origin_write = True
-        with patch.object(browser, "TURNSTILE_HOST", "localhost"):
+        with patch.object(browser, "TURNSTILE_HOST", "localhost"), self.assertLogs("GLaDOS", level="INFO") as blocked:
             result = self.driver.diagnose(self.session, {}, "first@example.com")
-        self.assertGreaterEqual(result["blocked_business_writes"], 1)
+        self.assertEqual(result["blocked_business_writes"], 2)
         self.assertEqual(self.server.posts, [])
+        output = "\n".join(blocked.output)
+        self.assertIn("method=POST host=localhost path=/cdn-cgi/challenge-platform/<redacted>", output)
+        self.assertIn("method=POST host=127.0.0.1 path=/<redacted>", output)
+        self.assertNotIn("private-", output)
 
     def test_diagnostic_reports_unfinished_turnstile_without_claiming_success(self):
         self.server.token = ""
