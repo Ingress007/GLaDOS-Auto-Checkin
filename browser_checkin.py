@@ -1,4 +1,5 @@
 """让官网页面完成签到验证；不复制验证算法、不复用 Turnstile 令牌。"""
+import json
 import logging
 import os
 import re
@@ -30,6 +31,27 @@ TOKEN_READY = """() => {
 }"""
 # 关闭自动化标记，使页面的 Turnstile 组件能自行完成验证（与真人浏览一致）。
 LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
+# 浏览器默认走系统 DNS，而路由器的透明代理会把域名解析成 fake-ip 并转走（境外网络），
+# 导致 Turnstile 无法通过。这里直接 DoH 解析真实 IP，强制浏览器直连家宽出口。
+DOH_URL = "https://dns.alidns.com/resolve?name={}&type=A"
+DIRECT_HOSTS = ("glados.cloud", "challenges.cloudflare.com")
+
+
+def _resolve_ipv4(host):
+    try:
+        with urllib.request.urlopen(DOH_URL.format(host), timeout=8) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    for item in data.get("Answer", []):
+        if isinstance(item, dict) and item.get("type") == 1 and item.get("data"):
+            return str(item["data"])
+    return None
+
+
+def _direct_resolver_args():
+    rules = [f"MAP {host} {ip}" for host in DIRECT_HOSTS if (ip := _resolve_ipv4(host))]
+    return [f"--host-resolver-rules={','.join(rules)}"] if rules else []
 
 
 class BrowserCheckinError(RuntimeError):
@@ -193,7 +215,7 @@ class BrowserCheckin:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         args = [executable, f"--user-data-dir={self.profile.name}",
-                *LAUNCH_ARGS,
+                *LAUNCH_ARGS, *_direct_resolver_args(),
                 f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
                 "--no-first-run", "--no-default-browser-check", "about:blank"]
         if self.headless:
@@ -227,7 +249,7 @@ class BrowserCheckin:
             # 缺少该参数时验证框会永久停在「Verifying...」，只能靠人工操作。
             self.browser = (self._launch_native() if self.launch_mode == "native" else
                             self.runtime.chromium.launch(headless=self.headless, channel=self.channel,
-                                                         args=LAUNCH_ARGS))
+                                                         args=LAUNCH_ARGS + _direct_resolver_args()))
             page = self.browser.new_page()
             self.user_agent = page.evaluate("navigator.userAgent")
             page.close()
