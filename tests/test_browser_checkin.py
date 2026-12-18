@@ -1,11 +1,15 @@
 """离线测试：本机 fixture 模拟官网，不连接 GLaDOS 或 Cloudflare。"""
+import errno
 import json
 import os
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -13,6 +17,88 @@ try:
     import browser_checkin as browser
 except ImportError:
     browser = None
+
+
+class BrowserCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.driver = browser.BrowserCheckin()
+        self.driver.profile = Mock()
+        self.driver.profile.name = str(Path(tempfile.gettempdir()) / "glados-chrome-fixture")
+
+    def test_temporary_directory_race_is_retried(self):
+        self.driver.profile.cleanup.side_effect = [
+            OSError(errno.ENOTEMPTY, "private profile content"),
+            OSError(errno.EACCES, "private profile content"), None]
+        with patch.object(browser.time, "sleep"):
+            self.driver.__exit__(None, None, None)
+        self.assertEqual(self.driver.profile.cleanup.call_count, 3)
+
+    def test_persistent_cleanup_failure_is_bounded_and_redacted(self):
+        self.driver.profile.cleanup.side_effect = OSError(errno.ENOTEMPTY, "private profile content")
+        with patch.object(browser.time, "sleep"), self.assertLogs("GLaDOS", "WARNING") as logs:
+            self.driver.__exit__(None, None, None)
+        self.assertEqual(self.driver.profile.cleanup.call_count, 3)
+        self.assertNotIn("private profile content", "\n".join(logs.output))
+        self.assertNotIn(self.driver.profile.name, "\n".join(logs.output))
+
+    def test_cleanup_failure_does_not_replace_the_business_exception(self):
+        self.driver.profile.cleanup.side_effect = OSError(errno.ENOTEMPTY, "private profile content")
+        original = ValueError("original business failure")
+        with patch.object(browser.BrowserCheckin, "__enter__", return_value=self.driver), \
+                patch.object(browser.time, "sleep"), self.assertLogs("GLaDOS", "WARNING"), \
+                self.assertRaises(ValueError) as raised:
+            with self.driver:
+                raise original
+        self.assertIs(raised.exception, original)
+
+    def test_native_browser_is_closed_gracefully_before_waiting_for_exit(self):
+        events = []
+        self.driver.browser = Mock()
+        self.driver.process = Mock()
+        self.driver.process.poll.return_value = None
+        self.driver.browser.new_browser_cdp_session.return_value.send.side_effect = events.append
+        self.driver.process.wait.side_effect = lambda **_: events.append("wait")
+        self.driver.__exit__(None, None, None)
+        self.assertEqual(events[:2], ["Browser.close", "wait"])
+        self.driver.process.terminate.assert_not_called()
+        self.driver.process.kill.assert_not_called()
+        self.driver.profile.cleanup.assert_called_once()
+
+    def test_unresponsive_native_browser_is_terminated_then_killed(self):
+        self.driver.browser = Mock()
+        self.driver.process = Mock()
+        self.driver.process.poll.return_value = None
+        timeout = subprocess.TimeoutExpired("fixture chrome", 5)
+        self.driver.process.wait.side_effect = [timeout, timeout, 0]
+        self.driver.__exit__(None, None, None)
+        self.driver.process.terminate.assert_called_once()
+        self.driver.process.kill.assert_called_once()
+        self.driver.profile.cleanup.assert_called_once()
+
+    def test_profile_is_not_deleted_when_browser_cannot_be_stopped(self):
+        self.driver.process = Mock()
+        self.driver.process.poll.return_value = None
+        self.driver.process.wait.side_effect = subprocess.TimeoutExpired("fixture chrome", 5)
+        with self.assertLogs("GLaDOS", "WARNING"):
+            self.driver.__exit__(None, None, None)
+        self.driver.profile.cleanup.assert_not_called()
+
+    def test_close_errors_do_not_prevent_other_resources_from_being_released(self):
+        self.driver.browser = Mock()
+        self.driver.browser.close.side_effect = RuntimeError("private browser content")
+        self.driver.runtime = Mock()
+        self.driver.runtime.stop.side_effect = RuntimeError("private browser content")
+        with self.assertLogs("GLaDOS", "WARNING") as logs:
+            self.driver.__exit__(None, None, None)
+        self.driver.runtime.stop.assert_called_once()
+        self.driver.profile.cleanup.assert_called_once()
+        self.assertNotIn("private browser content", "\n".join(logs.output))
+
+    def test_outside_profile_boundary_is_not_deleted_or_allowed_to_mask_results(self):
+        self.driver.profile.name = str(Path(tempfile.gettempdir()) / "unrelated-directory")
+        with self.assertLogs("GLaDOS", "WARNING"):
+            self.driver.__exit__(None, None, None)
+        self.driver.profile.cleanup.assert_not_called()
 
 
 class BrowserContractTests(unittest.TestCase):
@@ -85,7 +171,13 @@ class Fixture(BaseHTTPRequestHandler):
                 page = page.replace('<input type="hidden"', '<div style="height:2000px"></div><input type="hidden"')
                 page = page.replace("<script>", "<script>addEventListener('scroll',()=>{document.querySelector('input').value='visible-token'});")
             if self.server.background:
-                page = page.replace("<script>", "<script>fetch('/api/user/checkin',{method:'POST',body:'background'}).catch(()=>{});")
+                page = page.replace("<script>", "<script>fetch('/api/user/checkin?private-query=secret',"
+                                    "{method:'POST',body:'private-body'}).catch(()=>{});")
+            if getattr(self.server, "cross_origin_write", False):
+                page = page.replace("<script>",
+                                    "<script>fetch('http://localhost:%d/cdn-cgi/challenge-platform/private-segment',"
+                                    "{method:'POST',mode:'no-cors',body:'private-body'}).catch(()=>{});"
+                                    "fetch('/unrecognized/private-segment',{method:'POST'}).catch(()=>{});" % self.server.server_port)
             if self.server.checkbox:
                 page = page.replace("<script>", """<div id="verification"></div><script>
                     document.querySelector('#verification').attachShadow({mode:'closed'}).innerHTML =
@@ -154,6 +246,7 @@ class BrowserFlowTests(unittest.TestCase):
         self.server.below_fold = False
         self.server.checkbox = False
         self.server.background = False
+        self.server.cross_origin_write = False
         self.server.stall = False
         self.session = requests.Session()
         self.session.cookies.set("gld:sess", "original", domain="127.0.0.1", path="/")
@@ -198,6 +291,27 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertEqual(self.server.posts, [])
         self.assertEqual(list(self.session.cookies), before)
 
+    def test_readonly_diagnostic_reports_zero_submissions_even_for_background_checkin(self):
+        self.server.background = True
+        with self.assertLogs("GLaDOS", level="INFO") as blocked:
+            result = self.driver.diagnose(self.session, {}, "first@example.com")
+        self.assertFalse(result["checkin_submitted"])
+        self.assertGreaterEqual(result["blocked_business_writes"], 1)
+        self.assertEqual(self.server.posts, [])
+        self.assertIn("只读拦截: method=POST host=127.0.0.1 path=/api/user/checkin", "\n".join(blocked.output))
+        self.assertNotIn("private-", "\n".join(blocked.output))
+
+    def test_readonly_diagnostic_blocks_cross_origin_business_writes(self):
+        self.server.cross_origin_write = True
+        with patch.object(browser, "TURNSTILE_HOST", "localhost"), self.assertLogs("GLaDOS", level="INFO") as blocked:
+            result = self.driver.diagnose(self.session, {}, "first@example.com")
+        self.assertEqual(result["blocked_business_writes"], 2)
+        self.assertEqual(self.server.posts, [])
+        output = "\n".join(blocked.output)
+        self.assertIn("method=POST host=localhost path=/cdn-cgi/challenge-platform/<redacted>", output)
+        self.assertIn("method=POST host=127.0.0.1 path=/<redacted>", output)
+        self.assertNotIn("private-", output)
+
     def test_diagnostic_reports_unfinished_turnstile_without_claiming_success(self):
         self.server.token = ""
         result = self.driver.diagnose(self.session, {}, "first@example.com")
@@ -211,11 +325,11 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertTrue(result["turnstile_ready"])
         self.assertEqual(self.server.posts, [])
 
-    def test_diagnostic_scrolls_verification_area_into_view_without_clicking(self):
+    def test_diagnostic_does_not_scroll_to_activate_verification(self):
         self.server.token = ""
         self.server.below_fold = True
         result = self.driver.diagnose(self.session, {}, "first@example.com")
-        self.assertTrue(result["turnstile_ready"])
+        self.assertFalse(result["turnstile_ready"])
         self.assertEqual(self.server.posts, [])
 
     def test_verification_box_can_be_located_inside_closed_shadow_dom(self):
@@ -231,12 +345,12 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertEqual(boxes[0]["width"], 300)
         self.assertEqual(boxes[0]["height"], 65)
 
-    def test_standard_verification_checkbox_is_completed_without_business_post(self):
+    def test_readonly_diagnostic_does_not_operate_verification_checkbox(self):
         self.server.token = ""
         self.server.checkbox = True
         with patch.object(browser, "TURNSTILE_HOST", "127.0.0.1", create=True):
             result = self.driver.diagnose(self.session, {}, "first@example.com")
-        self.assertTrue(result["turnstile_ready"])
+        self.assertFalse(result["turnstile_ready"])
         self.assertEqual(self.server.posts, [])
 
     def test_account_context_does_not_leak_cookies_to_next_account(self):

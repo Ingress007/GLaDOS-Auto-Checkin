@@ -15,6 +15,11 @@ from glados_auth import is_auth_failure
 
 ORIGIN = "https://glados.cloud"
 TURNSTILE_HOST = "challenges.cloudflare.com"
+DIAGNOSTIC_PUBLIC_HOSTS = {"deepshark.net", "cloudflareinsights.com", "static.cloudflareinsights.com"}
+DIAGNOSTIC_PUBLIC_PATHS = {
+    "/api/user/checkin", "/api/user/onboard-events", "/api/event", "/cdn-cgi/rum",
+}
+CHALLENGE_PLATFORM_PREFIX = "/cdn-cgi/challenge-platform/"
 logger = logging.getLogger("GLaDOS")
 TOKEN_READY = """() => {
     try {
@@ -226,27 +231,66 @@ class BrowserCheckin:
             raise BrowserCheckinError("浏览器启动失败：chrome/msedge 需要已安装对应浏览器；chromium 请运行 python -m playwright install --with-deps chromium。有界面模式需要显示器或 xvfb") from None
 
     def __exit__(self, *_):
+        # CDP 连接的 close() 可能只断开连接；先请求自己启动的 Chrome 正常退出，
+        # 让它停止后台写入 profile，再等待进程并清理。收尾错误不能覆盖业务结果。
+        if self.browser and self.process:
+            try:
+                self.browser.new_browser_cdp_session().send("Browser.close")
+            except Exception:
+                # Chrome 退出会关闭 CDP；以下进程等待才是实际退出的判断依据。
+                pass
         try:
             if self.browser:
                 self.browser.close()
-        finally:
+        except Exception as error:
+            logger.warning("浏览器连接关闭失败，不影响已有签到结果 (%s)", type(error).__name__)
+
+        process_stopped = self._stop_native_process()
+        try:
+            if self.runtime:
+                self.runtime.stop()
+        except Exception as error:
+            logger.warning("浏览器控制器关闭失败，不影响已有签到结果 (%s)", type(error).__name__)
+        if self.profile and process_stopped:
+            self._cleanup_profile()
+
+    def _stop_native_process(self):
+        if not self.process or self.process.poll() is not None:
+            return True
+        # 先给正常退出留时间，超时才 terminate / kill；只操作自己创建的进程。
+        for action in (None, self.process.terminate, self.process.kill):
             try:
-                if self.runtime:
-                    self.runtime.stop()
-            finally:
-                if self.process and self.process.poll() is None:
-                    self.process.terminate()
-                    try:
-                        self.process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        self.process.kill()
-                        self.process.wait(timeout=5)
-                if self.profile:
-                    profile_path = Path(self.profile.name).resolve()
-                    if (profile_path.parent != Path(tempfile.gettempdir()).resolve()
-                            or not profile_path.name.startswith("glados-chrome-")):
-                        raise BrowserCheckinError("浏览器临时目录边界检查失败，已跳过清理")
-                    self.profile.cleanup()
+                if action:
+                    action()
+                self.process.wait(timeout=5)
+                return True
+            except subprocess.TimeoutExpired:
+                continue
+            except OSError:
+                if self.process.poll() is not None:
+                    return True
+                break
+        logger.warning("浏览器进程未能确认退出，保留临时目录，不影响已有签到结果")
+        return False
+
+    def _cleanup_profile(self):
+        for attempt in range(3):
+            try:
+                profile = Path(self.profile.name)
+                profile_path = profile.resolve()
+                # 每次递归清理前验证绝对路径，禁止越界或跟随顶层符号链接。
+                if (profile.is_symlink() or profile_path.parent != Path(tempfile.gettempdir()).resolve()
+                        or not profile_path.name.startswith("glados-chrome-")):
+                    logger.warning("浏览器临时目录边界检查失败，已跳过清理")
+                    return
+                self.profile.cleanup()
+                return
+            except OSError as error:
+                if attempt == 2:
+                    logger.warning("浏览器临时目录清理重试后仍失败，不影响已有签到结果 (%s)",
+                                   type(error).__name__)
+                    return
+                time.sleep(0.2 * (attempt + 1))
 
     def _wait_for_verification(self, page):
         deadline = time.monotonic() + min(self.timeout_ms, 30000) / 1000
@@ -267,9 +311,11 @@ class BrowserCheckin:
         sent = False
         armed = False
         base = urlsplit(ORIGIN)
+        diagnostic_hosts = DIAGNOSTIC_PUBLIC_HOSTS | {base.hostname, TURNSTILE_HOST}
         turnstile_codes = set()
         turnstile_http = set()
         blocked_verification = 0
+        blocked_business_writes = 0
 
         def console_message(message):
             # 只收集固定格式的错误码，不记录控制台原文（可能包含账号或令牌）。
@@ -281,13 +327,29 @@ class BrowserCheckin:
                 turnstile_http.add(response.status)
 
         def guard(route):
-            nonlocal sent, blocked_verification
+            nonlocal sent, blocked_verification, blocked_business_writes
             request = route.request
             url = urlsplit(request.url)
+            if readonly and request.method not in ("GET", "HEAD", "OPTIONS"):
+                # 拦截所有域的写请求，只观察页面及验证资源的加载情况。
+                blocked_business_writes += 1
+                route.abort()
+                if url.path.startswith(CHALLENGE_PLATFORM_PREFIX):
+                    blocked_verification += 1
+                    safe_path = CHALLENGE_PLATFORM_PREFIX + "<redacted>"
+                elif url.path in DIAGNOSTIC_PUBLIC_PATHS:
+                    safe_path = url.path
+                else:
+                    safe_path = "/<redacted>"
+                # 只输出已知公开域名和固定路径，原始 URL、请求头和请求体均不进入日志。
+                method = request.method if request.method in ("POST", "PUT", "PATCH", "DELETE") else "OTHER"
+                hostname = url.hostname if url.hostname in diagnostic_hosts else "<redacted>"
+                logger.info("只读拦截: method=%s host=%s path=%s", method, hostname, safe_path)
+                return
             if (url.scheme, url.netloc) == (base.scheme, base.netloc) and request.method not in ("GET", "HEAD", "OPTIONS"):
                 # 官网页面只能提交一次签到，不允许兑换、游戏、退出或验证码写操作。
-                if readonly or not armed or sent or request.method != "POST" or url.path != "/api/user/checkin":
-                    if url.path.startswith("/cdn-cgi/challenge-platform/"):
+                if not armed or sent or request.method != "POST" or url.path != "/api/user/checkin":
+                    if url.path.startswith(CHALLENGE_PLATFORM_PREFIX):
                         blocked_verification += 1
                     route.abort()
                     return
@@ -347,11 +409,12 @@ class BrowserCheckin:
                 return challenge
             if challenge.get("code") != 0 or not challenge.get("nonce"):
                 raise BrowserCheckinError("官网签到 challenge 被拒绝，未提交签到")
-            button.scroll_into_view_if_needed()
-            _verification_boxes(page)
-            ready = self._wait_for_verification(page) if challenge.get("turnstile") else False
             if readonly:
-                # 读取页面实际生成的令牌状态，不输出 nonce/proof/令牌本身。
+                # 给异步加载的验证资源一个短观察窗口，不操作页面验证控件。
+                required = bool(challenge.get("turnstile"))
+                if required and not turnstile_http:
+                    page.wait_for_timeout(min(self.timeout_ms, 1500))
+                ready = required and bool(page.evaluate(TOKEN_READY))
                 visibility = page.evaluate("({focused:document.hasFocus(),visible:document.visibilityState})")
                 if not ready and os.getenv("GLADOS_DIAGNOSTIC_SCREENSHOTS") == "true":
                     closed_boxes = _verification_boxes(page)
@@ -378,12 +441,17 @@ class BrowserCheckin:
                             except Exception:
                                 pass
                             break
-                return {"code": 0, "challenge_loaded": challenge.get("code") == 0 and bool(challenge.get("nonce")),
-                        "turnstile_required": bool(challenge.get("turnstile")), "turnstile_ready": ready,
+                return {"code": 0, "challenge_loaded": True, "challenge_http": challenge_response.status,
+                        "turnstile_required": required, "turnstile_ready": ready,
                         "turnstile_fields": page.locator('input[name="cf-turnstile-response"]').count(),
                         "turnstile_http": sorted(turnstile_http), "turnstile_codes": sorted(turnstile_codes),
-                        "blocked_verification": blocked_verification, "visibility": visibility}
+                        "blocked_verification": blocked_verification, "visibility": visibility,
+                        "checkin_submitted": sent, "blocked_business_writes": blocked_business_writes}
 
+            button.scroll_into_view_if_needed()
+            _verification_boxes(page)
+            if challenge.get("turnstile"):
+                self._wait_for_verification(page)
             logger.info("通过官网浏览器页面执行签到验证（当前浏览器会话最多提交一次）")
             armed = True
             with page.expect_event("requestfinished", predicate=lambda request: is_api(

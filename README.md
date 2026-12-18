@@ -4,6 +4,9 @@
 
 **无需服务器、无需编程基础**，每天自动帮你签到。
 
+> **2026-12-13 运行状态**：原 `GLaDOS Auto Checkin` 工作流已在本仓库暂停。近期接口返回 `code=6 / Bot check-in is not allowed`，并曾明确扣除积分，尚未验证恢复自动签到。
+> 排查可手动运行独立的 **GLaDOS Read-only Diagnostics** 工作流。它只读取首个已有账号的会话状态、页面 challenge 和验证资源。诊断成功表示这次只读查询已完成，签到接口的判定仍需服务端确认。
+
 ---
 
 ## ✨ 功能特性
@@ -73,7 +76,7 @@ GitHub Actions 中请在仓库 **Settings → Secrets and variables → Actions*
 | mode | 行为 |
 |------|------|
 | `checkin`（默认，定时任务也使用此模式） | 正常签到，按现有配置决定是否兑换积分 |
-| `diagnose` | 只检查已有缓存和官网验证是否自动就绪，不发验证码、不签到、不兑换、不写缓存 |
+| `diagnose` | 只检查已有缓存和验证页面能否加载，不操作验证框、不签到 |
 | `checkin-no-exchange` | 正常签到并允许必要的邮箱恢复，本次强制关闭积分兑换 |
 
 首次测试推荐选择 `checkin-no-exchange`。`runner` 默认是 GitHub 托管的 `ubuntu-latest`，也可手动选择 `windows-latest`；`account_limit` 默认 `0` 处理全部账号，设为 `1` 可先测试第一个账号，其他账号缓存不会被删除。定时任务每天北京时间 **09:17** 运行，按已有兑换配置执行。
@@ -199,7 +202,7 @@ python checkin.py --check-session
 
 它只查询已有 Cookie 的登录状态，不发送验证码、不签到、不兑换，也不修改缓存。日志会显示缓存文件路径、是否成功解密，以及各账号缓存是缺失、有效还是被服务器拒绝。正常运行也会明确输出“Cookie 缓存有效，直接复用，不发送邮件验证码”或重新登录的原因。不要每次重新生成 `COOKIE_STORE_KEY`，也不要删除 `.glados`；切换运行目录时需确保使用同一缓存路径。
 
-排查新签到验证时用 `python checkin.py --check-challenge`。此命令启动浏览器但不会点击签到、不发邮件验证码、不兑换或更新缓存；缓存缺失时会明确报告，需要先正常运行一次才能检查。本地默认使用无界面 Chromium，需要观察页面时可先设置 `$env:GLADOS_BROWSER_HEADLESS = "false"`；Linux 有界面运行需要显示器或 `xvfb-run -a`。单纯 `--check-session` 不需要启动 Chromium。
+排查新签到验证时用 `python checkin.py --check-challenge`。此命令使用已有会话，观察验证页面和 challenge 请求。浏览器拦截 HTTP 写请求，不操作验证框。缓存缺失或失效时会明确报告。本地默认使用无界面 Chromium，需要观察页面时可先设置 `$env:GLADOS_BROWSER_HEADLESS = "false"`。Linux 有界面运行需要显示器或 `xvfb-run -a`。单纯 `--check-session` 不需要启动 Chromium。
 
 ### 原有方式：手动配置 Cookie
 
@@ -352,6 +355,7 @@ A: 可以，配置多个 Secrets 即可同时推送。
 - 新增只读验证诊断、关闭兑换的单次测试模式和离线浏览器集成测试。
 - 自动完成 Cloudflare 标准验证勾选框，正常运行无需手动验证；已在 GitHub 托管 Ubuntu 验证四账号新签到及连续缓存复用。
 - Cloudflare 失败保留会话，不触发邮件重登；签到失败后跳过积分兑换。
+- 修复 Chrome 临时目录清理失败导致 Actions 标红、汇总通知中断的问题：先等待浏览器退出，清理失败有限重试并告警，保留原有签到结果。
 - 整合上游 challenge 修复（#26 / #27）；由官网浏览器流程统一完成验证，取代 Python 手算 proof 与旧协议回退。
 
 ### v2.2.0

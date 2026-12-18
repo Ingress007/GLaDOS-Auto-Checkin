@@ -895,15 +895,18 @@ def check_browser_challenges(settings, store, cookies):
                             continue
                         headers["cookie"] = entry
                     result = browser.diagnose(session, headers, entry if settings else None)
-                    passed = result.get("code") == 0 and result.get("challenge_loaded") and (
-                        not result.get("turnstile_required") or result.get("turnstile_ready"))
-                    logger.info("账号 %d 验证诊断: challenge=%s, Turnstile=%s, 自动验证=%s",
+                    passed = result.get("code") == 0 and bool(result.get("challenge_loaded"))
+                    logger.info("账号 %d 只读诊断: challenge=%s, HTTP=%s, 要求 Turnstile=%s, 观察到验证就绪=%s",
                                 index, bool(result.get("challenge_loaded")),
-                                bool(result.get("turnstile_required")), "就绪" if passed else "未完成")
+                                result.get("challenge_http", "未知"), bool(result.get("turnstile_required")),
+                                bool(result.get("turnstile_ready")))
                     logger.info("账号 %d 验证资源: 字段=%s, HTTP=%s, 错误码=%s, 被拦截的验证请求=%s, 可见性=%s",
                                 index, result.get("turnstile_fields", 0), result.get("turnstile_http", []),
                                 result.get("turnstile_codes", []), result.get("blocked_verification", 0),
                                 result.get("visibility", {}))
+                    logger.info("账号 %d 只读边界: 已提交签到=%s, 拦截写请求=%s",
+                                index, result.get("checkin_submitted", False),
+                                result.get("blocked_business_writes", 0))
                     failed |= not passed
                 except (AuthError, BrowserCheckinError) as error:
                     logger.warning("账号 %d 验证诊断失败: %s", index, error)
