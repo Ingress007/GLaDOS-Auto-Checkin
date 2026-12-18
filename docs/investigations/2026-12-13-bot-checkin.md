@@ -16,6 +16,30 @@
   真正可行的方向是更换出口：前置代理（`PROXY_URL`）、自建 runner 或本地/家用网络定时运行。
 - 该次测试使账号扣除 1 积分，因此工作流已再次 `disabled_manually`，避免每日定时持续扣分。
 
+## 2026-12-18 晚：家宽 + 真实 Chrome 签到成功（+12 分）
+
+- 结论修正：`code=6 Bot check-in is not allowed` 只出现在 GitHub Actions 出口 IP；
+  家宽出口不再被风控，全程未再扣分（积分 436 → 448）。
+- 家宽实测链路（三个独立卡点，逐个定位）：
+  1. 路由器直连（`--resolve` 到真实 IP，绕过 OpenClash fake-ip）提交 `token/nonce/proof`
+     → `code=4 reason=device-mismatch`（`loginDevice=Windows`、`currentDevice=Other`）。
+     补上 Chrome 的 `sec-ch-ua-platform: "Windows"` 等 client hints 头后该错误消失。
+  2. 之后变成 `code=5 reason=turnstile`
+     （`Cloudflare verification failed. Nothing was recorded — please retry.`）：
+     challenge 会返回 `turnstile: "0x4AAAAAAFF5pkT0bg7fX7nw"`，必须由真实浏览器完成 Turnstile。
+  3. Playwright 启动的 Chrome 默认 `navigator.webdriver=true`，Turnstile 永久停在「Verifying...」。
+     启动参数加 `--disable-blink-features=AutomationControlled` 后自动通过（实测 6~15 秒）。
+  4. 早于 15 秒点击验证框会打断 Turnstile 的自动验证，因此把勾选操作延后到 15 秒后；
+     headless 模式无法通过 Turnstile，必须使用有界面的 Chrome。
+- 最终成功日志：`签到验证参数: nonce=True, proof=True, Turnstile=True, 状态=ok` →
+  `code=0, "Checkin! Got 12 Points"`（后续复跑为 `code=1 repeated`，即已签到）。
+- 路由器（Kwrt 25.12 / aarch64，无 python，curl + jsonfilter + sha256sum）无法解决 Turnstile，
+  仅保留了 DNS 直连规则：`/etc/config/dhcp` 增加
+  `server=/glados.cloud/223.5.5.5`、`server=/challenges.cloudflare.com/223.5.5.5`（绕开 fake-ip）。
+- 现网运行方式：本机 Windows 计划任务 `GLaDOS-Auto-Checkin`，每日 09:17 运行
+  `C:\Users\ingress\.glados\run-checkin.ps1`（有界面 Chrome，`COOKIES` 来自
+  `~/.glados/cookie.txt`，日志 `~/.glados/checkin-YYYYMMDD.log`）。
+
 ## 当前结论
 
 原 `GLaDOS Auto Checkin` 工作流已通过 GitHub API 禁用，状态为

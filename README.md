@@ -349,6 +349,19 @@ A: 可以，配置多个 Secrets 即可同时推送。
 
 ## 🔄 更新日志
 
+### v2.4.0
+
+- 修复 Playwright 默认的自动化标记（`navigator.webdriver=true`）导致 Cloudflare Turnstile 永久停在
+  「Verifying…」的问题：启动参数增加 `--disable-blink-features=AutomationControlled`，官网验证框可以自动通过
+- 调整验证等待顺序：先静默等待 Turnstile 自行完成（实测 6~15 秒），15 秒后才尝试一次标准勾选框操作，
+  避免过早点击打断官方验证流程
+- 排查结论：`Bot check-in is not allowed (-1 point)` 是 GitHub Actions 托管出口 IP 被风控，
+  家宽出口不会触发；家宽下单次签到实测 `code=0, "Checkin! Got 12 Points"`。详见
+  `docs/investigations/2026-12-13-bot-checkin.md`
+- 注意：Turnstile 无法在 headless 模式下通过，签到必须使用有界面的 Chrome/Chromium
+- 本地每日运行参考：Windows 计划任务调用 `~/.glados/run-checkin.ps1`（09:17），
+  `COOKIES` 从 `~/.glados/cookie.txt` 读取，日志写入 `~/.glados/checkin-YYYYMMDD.log`
+
 ### v2.3.0
 
 - 通过官网 Chromium 页面执行新的签到 challenge、proof 和 Turnstile 流程；邮箱恢复、多账号和加密缓存继续保留。
