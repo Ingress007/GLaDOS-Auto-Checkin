@@ -33,9 +33,16 @@ logger = logging.getLogger("GLaDOS")
 
 # ==================== 配置 ====================
 CHECKIN_URL = "https://glados.cloud/api/user/checkin"
+CHALLENGE_URL = "https://glados.cloud/api/user/checkin/challenge"
 STATUS_URL = "https://glados.cloud/api/user/status"
 POINTS_URL = "https://glados.cloud/api/user/points"
 EXCHANGE_URL = "https://glados.cloud/api/user/exchange"
+PAYLOAD = {"token": "glados.cloud"}
+# 签到 challenge（上游 #26）：直接 POST 会被服务端判定为自动签到（Bot check-in）。
+# 官网前端流程：GET challenge 拿到一次性 nonce → 等约 2.6 秒 →
+# proof = sha256(f"{nonce}.{CHALLENGE_SUFFIX}") 随签到一并提交。
+CHALLENGE_SUFFIX = "glados-observe-v1"
+CHALLENGE_DELAY = 2.6  # 秒
 HEADERS_BASE = {
     "origin": "https://glados.cloud",
     "referer": "https://glados.cloud/console/checkin",
@@ -592,12 +599,63 @@ def classify_checkin(code: Any, message: str) -> str:
     return "fail"
 
 
-def checkin_request(session, headers, browser=None, expected_email=None):
-    """执行官网签到流程；提交后状态未知时不盲目重试。"""
-    if browser is not None:
-        return browser.submit(session, headers, expected_email)
-    with BrowserCheckin() as driver:
-        return driver.submit(session, headers, expected_email)
+def fetch_checkin_challenge(
+    session: requests.Session, headers: Dict[str, str]
+) -> Optional[Tuple[str, str]]:
+    """
+    获取签到 challenge 并计算 proof（上游 #26），成功返回 (nonce, proof)。
+
+    流程与官网前端一致：GET CHALLENGE_URL → 等待 CHALLENGE_DELAY 秒 →
+    proof = sha256(f"{nonce}.{CHALLENGE_SUFFIX}")。
+    任何失败（网络异常、响应异常、缺少 nonce、ttl 不足）都返回 None，
+    由调用方回退旧协议提交，本函数不抛异常、不参与外层重试。
+    """
+    try:
+        r = session.get(CHALLENGE_URL, headers=headers, timeout=TIMEOUT)
+        r.raise_for_status()
+        j = require_json(r)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("获取签到 challenge 失败，将按旧协议提交: %s", e)
+        return None
+
+    if j.get("code") != 0:
+        logger.warning("签到 challenge 响应异常: code=%s message=%s", j.get("code"), j.get("message"))
+        return None
+    data = j.get("data") if isinstance(j.get("data"), dict) else {}
+    nonce = j.get("nonce") or data.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        logger.warning("签到 challenge 未返回有效 nonce，将按旧协议提交")
+        return None
+
+    # ttl 单位为毫秒：等待时间必须落在有效期内，否则 nonce 提交时已过期
+    ttl = j.get("ttl", data.get("ttl"))
+    if isinstance(ttl, (int, float)) and not isinstance(ttl, bool):
+        if ttl <= CHALLENGE_DELAY * 1000:
+            logger.warning("签到 challenge ttl 过短(%s ms)，将按旧协议提交", ttl)
+            return None
+
+    time.sleep(CHALLENGE_DELAY)
+    proof = hashlib.sha256(f"{nonce}.{CHALLENGE_SUFFIX}".encode("utf-8")).hexdigest()
+    logger.info("已获取签到 challenge，等待 %.1f 秒后提交", CHALLENGE_DELAY)
+    return nonce, proof
+
+
+@retry_on_failure()
+def checkin_request(session: requests.Session, headers: Dict[str, str]) -> Dict[str, Any]:
+    """
+    执行签到请求（带重试）：纯 HTTP 提交 challenge nonce + proof（上游 #26 方案）。
+
+    每次尝试都重新获取 challenge（nonce 为一次性使用）。
+    """
+    payload = dict(PAYLOAD)
+    challenge = fetch_checkin_challenge(session, headers)
+    if challenge:
+        nonce, proof = challenge
+        payload.update({"nonce": nonce, "proof": proof})
+    else:
+        logger.warning("未取得签到 challenge，按旧协议提交（可能只获得 1 积分）")
+    r = session.post(CHECKIN_URL, headers=headers, json=payload, timeout=TIMEOUT)
+    return core_response(r)
 
 
 @retry_on_failure()
@@ -641,15 +699,12 @@ def checkin_account(
     index: int,
     exchange_plan: Optional[str] = None,
     expected_email: Optional[str] = None,
-    browser=None,
 ) -> Dict[str, Any]:
     """执行单个账号的签到，返回账号信息字典
 
     exchange_plan: 积分兑换计划名（plan100/plan200/plan500），为 None 时不兑换。
     """
     headers = {**HEADERS_BASE}
-    if browser is not None:
-        headers["user-agent"] = browser.user_agent
     if cookie is not None:
         session.cookies.clear()  # 兼容旧 COOKIES 模式
         headers["cookie"] = cookie
@@ -666,8 +721,7 @@ def checkin_account(
 
     try:
         # 1. 签到
-        j = (checkin_request(session, headers, browser, expected_email) if browser is not None
-             else checkin_request(session, headers))
+        j = checkin_request(session, headers)
         if is_auth_failure(j):
             auth_failed = True
             raise AuthError("登录会话失效或设备不一致，请重新登录")
@@ -798,10 +852,8 @@ def failed_account(index, email, message):
             "auth_failed": False}
 
 
-def run_email_accounts(settings, store, exchange_plan=None, browser=None):
+def run_email_accounts(settings, store, exchange_plan=None):
     headers = {**HEADERS_BASE}
-    if browser is not None:
-        headers["user-agent"] = browser.user_agent
     authenticator = EmailAuthenticator(settings, store, headers)
     accounts = []
     for index, email in enumerate(settings.emails, 1):
@@ -809,12 +861,12 @@ def run_email_accounts(settings, store, exchange_plan=None, browser=None):
         try:
             with requests.Session() as session:
                 logged_in = authenticator.prepare(session, email)
-                acc = checkin_account(session, None, index, exchange_plan, expected_email=email, browser=browser)
+                acc = checkin_account(session, None, index, exchange_plan, expected_email=email)
                 if acc.get("auth_failed"):
                     store.remove(email)
                     if not logged_in:  # 本轮最多执行一次邮箱登录，避免循环发码
                         authenticator.login(session, email)
-                        acc = checkin_account(session, None, index, exchange_plan, expected_email=email, browser=browser)
+                        acc = checkin_account(session, None, index, exchange_plan, expected_email=email)
                 if acc.get("auth_failed"):
                     store.remove(email)
                 elif acc["result"] in ("ok", "repeat"):
@@ -855,7 +907,7 @@ def check_cached_sessions(settings, store):
     return int(failed)
 
 
-def run_cookie_accounts(cookies, exchange_plan, browser=None):
+def run_cookie_accounts(cookies, exchange_plan):
     accounts = []
     with requests.Session() as session:
         for index, cookie in enumerate(cookies, 1):
@@ -865,7 +917,7 @@ def run_cookie_accounts(cookies, exchange_plan, browser=None):
                 accounts.append(failed_account(index, "[无效Cookie]", error))
             else:
                 logger.info("账号 %d 会话前缀识别为: %s:", index, extract_session_prefix(cookie))
-                accounts.append(checkin_account(session, cookie, index, exchange_plan, browser=browser))
+                accounts.append(checkin_account(session, cookie, index, exchange_plan))
             if index < len(cookies):
                 time.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
     return accounts
@@ -986,11 +1038,10 @@ def main(check_session=False, check_challenge=False, no_exchange=False, account_
     lines = []
 
     try:
-        with BrowserCheckin() as browser:
-            accounts = (run_email_accounts(mail_settings, store, exchange_plan, browser=browser)
-                        if mail_settings else run_cookie_accounts(cookies, exchange_plan, browser=browser))
+        accounts = (run_email_accounts(mail_settings, store, exchange_plan)
+                    if mail_settings else run_cookie_accounts(cookies, exchange_plan))
     except BrowserCheckinError as error:
-        logger.error("浏览器签到初始化失败: %s", error)
+        logger.error("签到初始化失败: %s", error)
         push_all("GLaDOS 签到失败", str(error))
         return 1
     for acc in accounts:

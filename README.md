@@ -14,7 +14,8 @@
 - ✅ 每天自动签到，已签到自动识别
 - 📧 统一 Gmail 收件箱 + IMAP 应用专用密码：多账号 Cookie 失效后自动读取对应验证码重新登录
 - 🔐 新 Cookie 按邮箱隔离，用 Fernet 加密后缓存，下一次 Actions 继续使用，无需额外 GitHub PAT
-- 🌐 通过标准 Chromium 执行官网的签到 challenge / proof / Cloudflare Turnstile 流程
+- 🌐 签到使用官网 challenge + proof 流程（上游 #26 方案，纯 HTTP，不启动浏览器）
+- 🔍 可用 `--check-challenge` 启动 Chromium 做只读验证诊断（可选，不影响签到）
 - 👥 支持多账号：邮箱模式每行一个邮箱；Cookie 模式用 `|||`、`&` 或换行连接
 - 📊 查询总积分和剩余天数
 - 📬 8 种推送渠道：PushDeer / Server酱 / Telegram / PushPlus / 钉钉 / 飞书 / 企业微信 / 云湖
@@ -32,7 +33,7 @@
 ```
 .
 ├── checkin.py                 # 签到脚本
-├── browser_checkin.py         # 官网浏览器签到、账号隔离与只读验证诊断
+├── browser_checkin.py         # 可选的只读验证诊断（--check-challenge），不参与签到提交
 ├── glados_auth.py             # 多账号邮箱登录、只读 IMAP、加密 Cookie 存储
 ├── requirements.txt           # 运行依赖
 ├── tests/                     # 离线测试，不访问真实邮箱或 GLaDOS
@@ -65,31 +66,29 @@ GitHub Actions 中请在仓库 **Settings → Secrets and variables → Actions*
 
 ### 新签到验证与 GitHub Actions
 
-**正常运行无需手动验证。** Actions 会启动浏览器完成官网的 challenge、proof 和 Cloudflare Turnstile 验证，再提交签到；出现标准的 “Verify you are human” 勾选框时，会自动进行一次正常勾选并等待官方令牌。无需自托管服务器或第三方验证码服务。
+**正常运行无需浏览器，也无需手动验证。** 脚本直接按官网前端流程完成签到：先 `GET /api/user/checkin/challenge` 取一次性 nonce，等待约 2.6 秒后以 `sha256(nonce + ".glados-observe-v1")` 生成 proof，再随 `token` 一并 `POST /api/user/checkin`。该流程与上游 [#26](https://github.com/MZRidaz/GLaDOS-Auto-Checkin/pull/26) 修复一致，不启动浏览器、不处理 Cloudflare 勾选框。
 
 已有用户升级后继续使用原来的配置即可，**不需要新增 Secrets**。邮箱模式仍使用下文四项配置，多账号按邮箱分别保存 Cookie。缓存有效时直接复用；仅缓存缺失、明确失效或设备不匹配时才通过 Gmail 恢复一次登录。浏览器、登录和查询使用相同的 User-Agent，更新后的 Cookie 继续加密缓存。
 
-首次升级若旧会话被网站判定为设备不匹配，可能各收到一封新验证码；之后缓存有效就不会重复发码。原有 `COOKIES` 模式也使用新的浏览器签到流程，但失效时仍需自行更新 Cookie。
+首次升级若旧会话被网站判定为设备不匹配，可能各收到一封新验证码；之后缓存有效就不会重复发码。原有 `COOKIES` 模式也使用同一签到流程，但失效时仍需自行更新 Cookie。
 
 手动点击 **Actions → GLaDOS Auto Checkin → Run workflow** 时可选择 `mode`：
 
 | mode | 行为 |
 |------|------|
 | `checkin`（默认，定时任务也使用此模式） | 正常签到，按现有配置决定是否兑换积分 |
-| `diagnose` | 只检查已有缓存和验证页面能否加载，不操作验证框、不签到 |
+| `diagnose` | 只读诊断：启动 Chromium 检查已有缓存和 challenge 能否加载，不签到、不操作验证框 |
 | `checkin-no-exchange` | 正常签到并允许必要的邮箱恢复，本次强制关闭积分兑换 |
 
 首次测试推荐选择 `checkin-no-exchange`。`runner` 默认是 GitHub 托管的 `ubuntu-latest`，也可手动选择 `windows-latest`；`account_limit` 默认 `0` 处理全部账号，设为 `1` 可先测试第一个账号，其他账号缓存不会被删除。定时任务每天北京时间 **09:17** 运行，按已有兑换配置执行。
 
 **已验证的运行结果**：GitHub 托管 Ubuntu 上[四账号当天新签到](https://github.com/Ingress007/GLaDOS-Auto-Checkin/actions/runs/43613098333)均成功，获得 11 / 2 / 2 / 2 积分；[随后一轮](https://github.com/Ingress007/GLaDOS-Auto-Checkin/actions/runs/43613615401)及[连续复测第 1 轮](https://github.com/Ingress007/GLaDOS-Auto-Checkin/actions/runs/43659782975)、[第 2 轮](https://github.com/Ingress007/GLaDOS-Auto-Checkin/actions/runs/43659904441)、[第 3 轮](https://github.com/Ingress007/GLaDOS-Auto-Checkin/actions/runs/43660046984)均正常完成验证并返回“已签到”，复用缓存、未发验证码。这些运行均未兑换积分；重复测试不代表再次领取新积分。
 
-如果后续再次遇到 Cloudflare 错误，先运行 `diagnose` 查看验证资源状态和错误码。验证失败时会保留会话、继续下一个账号，不会因验证错误反复发验证码，也不会在签到失败后兑换积分。若验证框可见但未完成，诊断会仅截取验证框作为 `verification-widget` artifact，保留 1 天；不上传完整账号页面、Cookie 或邮箱凭据。
+如果后续再次遇到 Cloudflare 错误或 `Bot check-in is not allowed`，先运行 `diagnose` 查看 challenge 资源状态。签到失败时会保留会话、继续下一个账号，不会因验证错误反复发验证码，也不会在签到失败后兑换积分。若验证框可见但未完成，诊断会仅截取验证框作为 `verification-widget` artifact，保留 1 天；不上传完整账号页面、Cookie 或邮箱凭据。
 
-网站将来若改用图片题或调整验证规则，仍可能需要适配；当前只处理标准勾选框，不处理图片题。Turnstile 令牌短时有效且只能使用一次，不应保存为长期 Secret；在本地手动验证所得的结果也不能直接移交给 GitHub runner。
+#### 浏览器与本地排查选项（仅诊断）
 
-#### 浏览器与本地排查选项
-
-Actions 自动安装依赖，实际签到使用 runner 自带的稳定版 Chrome；Ubuntu 通过 `xvfb` 提供显示环境，Windows 使用桌面环境。每个账号使用独立浏览器上下文，临时 profile 退出后删除。官网页面负责生成 nonce、proof 和真实 Turnstile 令牌，脚本不再直接发送旧的固定 token 请求。浏览器只放行本次签到的业务写请求；积分兑换仍由 Python 按显式配置执行。
+正常签到（`checkin` / `checkin-no-exchange`）是纯 Python 请求，不需要安装 Chromium。只有 `diagnose` 模式会启动浏览器：Actions 会自动安装 Playwright 依赖，Ubuntu 通过 `xvfb` 提供显示环境，Windows 使用桌面环境。每个账号使用独立浏览器上下文，临时 profile 退出后删除。积分兑换仍由 Python 按显式配置执行。
 
 本地先执行 `python -m playwright install chromium`。默认由 Playwright 启动 Chromium；已安装 Chrome 或 Edge 时可设置 `GLADOS_BROWSER_CHANNEL=chrome` 或 `msedge`。Actions 使用 `GLADOS_BROWSER_LAUNCH=native` 独立启动 Chrome 并通过本机 DevTools 连接；本地也可用该变量对比启动方式，不需要修改邮箱配置。
 
@@ -349,6 +348,13 @@ A: 可以，配置多个 Secrets 即可同时推送。
 
 ## 🔄 更新日志
 
+### v2.4.0
+
+- 签到改回上游 [#26](https://github.com/MZRidaz/GLaDOS-Auto-Checkin/pull/26) 的纯 HTTP 方案：`GET /api/user/checkin/challenge` → 等待约 2.6 秒 → `sha256(nonce + ".glados-observe-v1")` 作为 proof 随签到提交；不再需要浏览器或 Cloudflare 令牌
+- challenge 获取失败（网络异常、响应异常、nonce 缺失、ttl 不足）时回退旧协议提交并输出告警，不中断签到；每次重试重新获取 nonce
+- 浏览器（`browser_checkin.py`）降级为只读诊断 `--check-challenge` / Actions `diagnose` 模式；Actions 正常签到不再安装 Chromium、不再用 `xvfb-run`
+- 新增 challenge/proof、ttl 不足回退、纯 HTTP 不启动浏览器等离线测试
+
 ### v2.3.0
 
 - 通过官网 Chromium 页面执行新的签到 challenge、proof 和 Turnstile 流程；邮箱恢复、多账号和加密缓存继续保留。
@@ -369,7 +375,7 @@ A: 可以，配置多个 Secrets 即可同时推送。
 
 ### v2.1.2
 
-以下为该版本的历史行为，当前 v2.3.0 已改用上述官网浏览器验证流程，不再回退旧协议。
+以下为该版本的历史行为，系统曾在 v2.3.0 改用官网浏览器验证流程，v2.4.0 已回到该方案。
 
 **问题修复**
 - 修复签到只获得 1 积分的问题（#26）：GLaDOS 官网签到新增了 challenge 验证，脚本直接提交会被服务端判定为自动签到、只发保底 1 分。现在签到前会先请求 `/api/user/checkin/challenge` 取得一次性 nonce，等待约 2.6 秒后以 `sha256(nonce + ".glados-observe-v1")` 计算 proof 并随签到一并提交，与官网前端流程一致

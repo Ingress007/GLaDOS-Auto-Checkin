@@ -55,6 +55,7 @@ jobs:
         run: pip install -r requirements.txt --no-cache-dir
 
       - name: Install Chromium
+        if: inputs.mode == 'diagnose'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -66,7 +67,7 @@ jobs:
       - name: Run offline tests
         run: python -m unittest discover -s tests -v
         env:
-          GLADOS_BROWSER_TESTS: '1'
+          GLADOS_BROWSER_TESTS: ${{ inputs.mode == 'diagnose' && '1' || '0' }}
 
       # 缓存中只有 Fernet 密文，解密密钥仅在签到步骤通过 Secrets 提供。
       - name: Restore encrypted cookies
@@ -83,15 +84,16 @@ jobs:
       - name: Run checkin
         shell: bash
         run: |
-          display=()
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            google-chrome --version
-            display=(xvfb-run -a)
-          fi
           case "$RUN_MODE" in
-            diagnose) "${display[@]}" python checkin.py --check-challenge --account-limit "$ACCOUNT_LIMIT" ;;
-            checkin-no-exchange) "${display[@]}" python checkin.py --no-exchange --account-limit "$ACCOUNT_LIMIT" ;;
-            checkin) "${display[@]}" python checkin.py --account-limit "$ACCOUNT_LIMIT" ;;
+            diagnose)
+              display=()
+              if [ "$RUNNER_OS" = "Linux" ]; then
+                google-chrome --version
+                display=(xvfb-run -a)
+              fi
+              "${display[@]}" python checkin.py --check-challenge --account-limit "$ACCOUNT_LIMIT" ;;
+            checkin-no-exchange) python checkin.py --no-exchange --account-limit "$ACCOUNT_LIMIT" ;;
+            checkin) python checkin.py --account-limit "$ACCOUNT_LIMIT" ;;
             *) echo "Unknown run mode"; exit 1 ;;
           esac
         env:

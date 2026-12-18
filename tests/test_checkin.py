@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,21 +19,57 @@ def result(index, email, status="repeat", expired=False):
 
 
 class CheckinIntegrationTests(unittest.TestCase):
-    def test_profile_cleanup_failure_still_returns_success_and_pushes_summary(self):
-        driver = checkin.BrowserCheckin()
-        driver.profile = Mock()
-        driver.profile.name = str(Path(tempfile.gettempdir()) / "glados-chrome-fixture")
-        driver.profile.cleanup.side_effect = OSError(errno.ENOTEMPTY, "private profile content")
+    def test_python_checkin_flow_runs_without_any_browser(self):
         with patch.dict("os.environ", {"COOKIES": "gld:sess=x; gld:sess.sig=y"}, clear=True), \
-                patch.object(checkin, "BrowserCheckin", return_value=driver), \
-                patch.object(type(driver), "__enter__", return_value=driver), \
-                patch.object(checkin, "run_cookie_accounts", return_value=[result(1, "first@gmail.com")]), \
-                patch("browser_checkin.time.sleep"), \
+                patch.object(checkin, "checkin_request", return_value={"code": 1}) as request, \
+                patch.object(checkin, "api_get", side_effect=[
+                    {"code": 0, "data": {"email": "first@gmail.com"}}, {"points": 1}]), \
+                patch.object(checkin, "BrowserCheckin", side_effect=AssertionError("browser used")), \
                 patch.object(checkin, "push_all", return_value=(1, 1)) as push, \
-                self.assertLogs("GLaDOS", "WARNING"):
+                patch.object(checkin.time, "sleep"):
             self.assertEqual(checkin.main(no_exchange=True), 0)
+        self.assertEqual(request.call_count, 1)
         self.assertEqual(push.call_count, 1)
         self.assertIn("fi***t@gmail.com", push.call_args.args[1])
+
+    def test_challenge_proof_is_computed_and_sent_with_checkin(self):
+        session = Mock()
+        session.get.return_value.json.return_value = {"code": 0, "nonce": "abc123", "ttl": 60000}
+        session.get.return_value.raise_for_status.return_value = None
+        session.post.return_value.json.return_value = {"code": 0, "message": "Got 2 points"}
+        session.post.return_value.status_code = 200
+        with patch.object(checkin.time, "sleep") as sleep:
+            outcome = checkin.checkin_request(session, {**checkin.HEADERS_BASE})
+        self.assertEqual(outcome["code"], 0)
+        self.assertEqual(session.get.call_args.args[0], checkin.CHALLENGE_URL)
+        sleep.assert_called_once_with(checkin.CHALLENGE_DELAY)
+        sent = session.post.call_args.kwargs["json"]
+        self.assertEqual(sent["token"], "glados.cloud")
+        self.assertEqual(sent["nonce"], "abc123")
+        expected = hashlib.sha256(f"abc123.{checkin.CHALLENGE_SUFFIX}".encode()).hexdigest()
+        self.assertEqual(sent["proof"], expected)
+
+    def test_challenge_failure_falls_back_to_legacy_payload(self):
+        session = Mock()
+        session.get.side_effect = requests.ConnectionError("challenge down")
+        session.post.return_value.json.return_value = {"code": 0, "message": "Got 1 points"}
+        session.post.return_value.status_code = 200
+        with patch.object(checkin.time, "sleep") as sleep, self.assertLogs("GLaDOS", "WARNING"):
+            outcome = checkin.checkin_request(session, {**checkin.HEADERS_BASE})
+        self.assertEqual(outcome["code"], 0)
+        sleep.assert_not_called()
+        self.assertEqual(session.post.call_args.kwargs["json"], dict(checkin.PAYLOAD))
+
+    def test_short_challenge_ttl_is_skipped_instead_of_using_expired_nonce(self):
+        session = Mock()
+        session.get.return_value.json.return_value = {"code": 0, "nonce": "abc123", "ttl": 1000}
+        session.get.return_value.raise_for_status.return_value = None
+        session.post.return_value.json.return_value = {"code": 0, "message": "Got 1 points"}
+        session.post.return_value.status_code = 200
+        with patch.object(checkin.time, "sleep") as sleep, self.assertLogs("GLaDOS", "WARNING"):
+            checkin.checkin_request(session, {**checkin.HEADERS_BASE})
+        sleep.assert_not_called()
+        self.assertNotIn("nonce", session.post.call_args.kwargs["json"])
 
     def test_turnstile_reason_takes_priority_over_auth_like_error_message(self):
         with patch.object(checkin, "checkin_request", return_value={
@@ -111,9 +148,8 @@ class CheckinIntegrationTests(unittest.TestCase):
                 patch.object(checkin, "checkin_request", return_value={"code": 1}), \
                 patch.object(checkin, "api_get", side_effect=[
                     {"code": 0, "data": {"email": "first@gmail.com"}}, {"points": 1}]), \
-                patch.object(checkin, "BrowserCheckin") as browser, \
+                patch.object(checkin, "BrowserCheckin", side_effect=AssertionError("browser used")), \
                 patch("glados_auth.GmailMailbox", side_effect=AssertionError("legacy mode opened mail")):
-            browser.return_value.__enter__.return_value.user_agent = "fixture browser"
             self.assertEqual(checkin.main(), 0)
 
     def test_wrong_account_status_stops_before_exchange(self):
@@ -140,7 +176,6 @@ class EmailAccountsTests(unittest.TestCase):
         before = self.store.path.read_bytes()
         with patch.object(auth.MailSettings, "from_env", return_value=self.config), \
                 patch.object(checkin, "CookieStore", return_value=self.store), \
-                patch.object(checkin, "BrowserCheckin"), \
                 patch.object(checkin, "run_email_accounts", return_value=[result(1, "first@gmail.com")]) as run, \
                 patch.object(checkin, "push_all", return_value=(0, 0)):
             self.assertEqual(checkin.main(account_limit=1, no_exchange=True), 0)
