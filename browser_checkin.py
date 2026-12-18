@@ -28,6 +28,8 @@ TOKEN_READY = """() => {
     return [...document.querySelectorAll('input[name="cf-turnstile-response"]')]
         .some(node => node.value.length > 0);
 }"""
+# 关闭自动化标记，使页面的 Turnstile 组件能自行完成验证（与真人浏览一致）。
+LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 
 
 class BrowserCheckinError(RuntimeError):
@@ -191,6 +193,7 @@ class BrowserCheckin:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         args = [executable, f"--user-data-dir={self.profile.name}",
+                *LAUNCH_ARGS,
                 f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
                 "--no-first-run", "--no-default-browser-check", "about:blank"]
         if self.headless:
@@ -220,8 +223,11 @@ class BrowserCheckin:
             raise BrowserCheckinError("请安装 requirements.txt 依赖及 Chromium：python -m playwright install chromium") from None
         try:
             self.runtime = sync_playwright().start()
+            # Turnstile 会识别 Playwright 默认开启的自动化标记（navigator.webdriver=true），
+            # 缺少该参数时验证框会永久停在「Verifying...」，只能靠人工操作。
             self.browser = (self._launch_native() if self.launch_mode == "native" else
-                            self.runtime.chromium.launch(headless=self.headless, channel=self.channel))
+                            self.runtime.chromium.launch(headless=self.headless, channel=self.channel,
+                                                         args=LAUNCH_ARGS))
             page = self.browser.new_page()
             self.user_agent = page.evaluate("navigator.userAgent")
             page.close()
@@ -293,12 +299,15 @@ class BrowserCheckin:
                 time.sleep(0.2 * (attempt + 1))
 
     def _wait_for_verification(self, page):
+        # Turnstile 在非自动化环境会自行验证（实测 6~15 秒）；过早点击勾选框反而会
+        # 中断官方验证流程，所以先静默等待，超时后半程才尝试一次标准勾选。
         deadline = time.monotonic() + min(self.timeout_ms, 30000) / 1000
+        click_after = time.monotonic() + 15
         interacted = False
         while time.monotonic() < deadline:
             if page.evaluate(TOKEN_READY):
                 return True
-            if not interacted:
+            if not interacted and time.monotonic() >= click_after:
                 interacted = _activate_verification_checkbox(page)
             page.wait_for_timeout(250)
         return bool(page.evaluate(TOKEN_READY))
