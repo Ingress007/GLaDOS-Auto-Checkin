@@ -1,5 +1,21 @@
 # 2026-12-13 签到业务反机器人拒绝排查
 
+## 2026-12-18 更新：纯 HTTP challenge+proof 仍被拒，上游已宣告终止
+
+- 已把签到改回上游 #26 的纯 HTTP 方案（`GET /api/user/checkin/challenge` → 等 2.6 秒 →
+  `sha256(nonce + ".glados-observe-v1")` → 带 nonce/proof 提交），不启动浏览器。
+- 实测 [run 50310404513](https://github.com/Ingress007/GLaDOS-Auto-Checkin/actions/runs/50310404513)：
+  缓存复用成功（未发验证码）、challenge 已取得（日志“已获取签到 challenge，等待 2.6 秒后提交”），
+  仍返回 `Bot check-in is not allowed (-1 point).`，总积分 436。
+  说明 code=6 与 nonce/proof、Turnstile 令牌无关。
+- 上游 [MZRidaz/GLaDOS-Auto-Checkin](https://github.com/MZRidaz/GLaDOS-Auto-Checkin) 当前 main 已在
+  README 写明：“glados 官方增加了对 GitHub bot IP 的限制，导致无法签到……本项目终。”
+  上游 12-13 曾提交 `3408f28 修复签到风控拦截`（curl_cffi Chrome 指纹 + `PROXY_URL` 前置代理），
+  随后 `8c7c762` 回滚，最终 main 回到 2026-11-01 版本（无 challenge、无 curl_cffi）。
+- 结论：失败来自 GitHub 托管 runner 出口 IP 被风控，不是缺 challenge/proof。
+  真正可行的方向是更换出口：前置代理（`PROXY_URL`）、自建 runner 或本地/家用网络定时运行。
+- 该次测试使账号扣除 1 积分，因此工作流已再次 `disabled_manually`，避免每日定时持续扣分。
+
 ## 当前结论
 
 原 `GLaDOS Auto Checkin` 工作流已通过 GitHub API 禁用，状态为
